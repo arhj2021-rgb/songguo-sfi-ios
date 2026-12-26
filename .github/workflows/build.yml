@@ -1,0 +1,143 @@
+name: Build Songguo SFI unsigned IPA
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [ main ]
+    paths:
+      - '.github/workflows/build.yml'
+
+permissions:
+  contents: read
+
+concurrency:
+  group: sfi-builder-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  build:
+    runs-on: xcode-27
+    timeout-minutes: 150
+    steps:
+      - name: Checkout sing-box v1.14.11 with Apple client
+        uses: actions/checkout@v5
+        with:
+          repository: SagerNet/sing-box
+          ref: v1.14.11
+          submodules: recursive
+          fetch-depth: 1
+
+      - name: Setup Go
+        uses: actions/setup-go@v5
+        with:
+          go-version: 1.26.12
+          cache: false
+
+      - name: Patch Go for iOS
+        run: bash .github/patch_go_for_ios.sh
+
+      - name: Cache Go modules
+        uses: actions/cache@v4
+        with:
+          path: ~/go/pkg/mod
+          key: go-mod-macos-${{ hashFiles('go.sum') }}
+          restore-keys: go-mod-macos-
+
+      - name: Cache Go build
+        uses: actions/cache@v4
+        with:
+          path: ~/Library/Caches/go-build
+          key: libbox-go-build-ios-arm64-1.26.12-${{ hashFiles('go.sum') }}
+          restore-keys: libbox-go-build-ios-arm64-1.26.12-
+
+      - name: Set tag
+        run: git tag v1.14.11 -f
+
+      - name: Build Libbox (ios/arm64)
+        env:
+          GOTOOLCHAIN: local
+        run: |
+          set -euo pipefail
+          make lib_install
+          export PATH="$PATH:$(go env GOPATH)/bin"
+          go run ./cmd/internal/build_libbox -target apple -platform ios/arm64
+          test -d Libbox.xcframework
+          cp -R Libbox.xcframework clients/apple/Libbox.xcframework
+
+      - name: Allow local loopback (non App Store build)
+        run: |
+          set -euo pipefail
+          python3 - <<'PY'
+          from pathlib import Path
+          p = Path('clients/apple/Library/Shared/Variant.swift')
+          s = p.read_text()
+          assert 'public static let underAppStore = true' in s
+          s = s.replace('public static let underAppStore = true', 'public static let underAppStore = false')
+          p.write_text(s)
+          print('patched underAppStore = false')
+          PY
+          grep -n 'underAppStore' clients/apple/Library/Shared/Variant.swift
+
+      - name: Trust build plugins
+        run: defaults write com.apple.dt.Xcode IDESkipPackagePluginFingerprintValidatation -bool YES
+
+      - name: Resolve Swift packages
+        working-directory: clients/apple
+        run: |
+          set -euo pipefail
+          xcodebuild -resolvePackageDependencies \
+            -scheme SFI \
+            -clonedSourcePackagesDirPath "$RUNNER_TEMP/SourcePackages" \
+            -derivedDataPath "$RUNNER_TEMP/DerivedData"
+
+      - name: Archive SFI
+        working-directory: clients/apple
+        env:
+          DISABLE_SWIFTLINT: "1"
+        run: |
+          set -euo pipefail
+          xcodebuild archive \
+            -skipMacroValidation \
+            -skipPackagePluginValidation \
+            -clonedSourcePackagesDirPath "$RUNNER_TEMP/SourcePackages" \
+            -derivedDataPath "$RUNNER_TEMP/DerivedData" \
+            -scheme SFI \
+            -configuration Release \
+            -destination 'generic/platform=iOS' \
+            -archivePath build/SFI.xcarchive \
+            MARKETING_VERSION=1.14.11 \
+            BASE_PACKAGE_IDENTIFIER=com.songguo.sfibox \
+            APP_GROUP_IDENTIFIER=group.com.songguo.sfibox \
+            INFOPLIST_KEY_CFBundleDisplayName="松果 SFI" \
+            CODE_SIGNING_ALLOWED=NO \
+            CODE_SIGNING_REQUIRED=NO \
+            CODE_SIGN_IDENTITY="" \
+            ENABLE_BITCODE=NO \
+            STRIP_SWIFT_SYMBOLS=NO \
+            STRIP_INSTALLED_PRODUCT=NO \
+            COPY_PHASE_STRIP=NO
+          test -d "build/SFI.xcarchive/Products/Applications"
+          APP=$(find "build/SFI.xcarchive/Products/Applications" -maxdepth 1 -name '*.app' | head -1)
+          echo "APP=$APP"
+          /usr/libexec/PlistBuddy -c "Print :CFBundleIdentifier" "$APP/Info.plist"
+
+      - name: Package unsigned IPA
+        run: |
+          set -euo pipefail
+          APPS_DIR="clients/apple/build/SFI.xcarchive/Products/Applications"
+          APP=$(find "$APPS_DIR" -maxdepth 1 -name '*.app' | head -1)
+          test -n "$APP"
+          rm -rf out && mkdir -p out/Payload
+          cp -R "$APP" out/Payload/
+          find out/Payload -name '_CodeSignature' -type d -prune -exec rm -rf {} +
+          (cd out && zip -qry "../Songguo-SFI-1.14.11-unsigned.ipa" Payload)
+          ls -lh Songguo-SFI-1.14.11-unsigned.ipa
+          shasum -a 256 Songguo-SFI-1.14.11-unsigned.ipa | tee Songguo-SFI-1.14.11-unsigned.sha256
+
+      - name: Upload IPA
+        uses: actions/upload-artifact@v4
+        with:
+          name: songguo-sfi-unsigned-ipa
+          path: |
+            Songguo-SFI-1.14.11-unsigned.ipa
+            Songguo-SFI-1.14.11-unsigned.sha256
