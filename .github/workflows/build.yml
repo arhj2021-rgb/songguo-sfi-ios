@@ -16,7 +16,7 @@ concurrency:
 
 jobs:
   build:
-    runs-on: xcode-27
+    runs-on: macos-15
     timeout-minutes: 150
     steps:
       - name: Checkout sing-box v1.14.11 with Apple client
@@ -134,10 +134,18 @@ jobs:
           ls -lh Songguo-SFI-1.14.11-unsigned.ipa
           shasum -a 256 Songguo-SFI-1.14.11-unsigned.ipa | tee Songguo-SFI-1.14.11-unsigned.sha256
 
+      - name: Archive Libbox
+        run: |
+          set -euo pipefail
+          tar -czf Libbox-ios.xcframework.tar.gz Libbox.xcframework
+          ls -lh Libbox-ios.xcframework.tar.gz
+
       - name: Upload IPA
+        if: always()
         uses: actions/upload-artifact@v4
         with:
           name: songguo-sfi-unsigned-ipa
           path: |
             Songguo-SFI-1.14.11-unsigned.ipa
             Songguo-SFI-1.14.11-unsigned.sha256
+            Libbox-ios.xcframework.tar.gz
